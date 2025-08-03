@@ -1,0 +1,279 @@
+D:\projects\后端代码\server\controllers\archiveCategoryController.js
+  const ArchiveCategory = require('../models/ArchiveCategory');
+
+/**
+ * 构建树形结构（修复空值问题版本）
+ * @param {Array} categories - 扁平的分类数组
+ * @param {ObjectId|null} parentId - 父分类ID（默认为顶级分类）
+ * @returns {Array} 树形结构数组
+ */
+const buildTree = (categories, parentId = null) => {
+    const tree = [];
+    for (let i = 0; i < categories.length; i++) {
+        const current = categories[i];
+        const currentParentId = current.parentId;
+
+        // 安全判断父ID是否匹配（处理null/undefined和类型转换）
+        let isMatch = false;
+        if (parentId === null) {
+            // 顶级分类：parentId必须为null（兼容数据库可能的异常值）
+            isMatch = currentParentId === null || currentParentId === undefined;
+        } else {
+            // 子分类：将ObjectId转为字符串比较（避免类型不匹配）
+            isMatch = currentParentId?.toString() === parentId.toString();
+        }
+
+        if (isMatch) {
+            // 递归查询子分类
+            const children = buildTree(categories, current._id);
+            if (children.length > 0) {
+                current.children = children; // 仅在有子分类时添加children字段
+            }
+            tree.push(current);
+        }
+    }
+    return tree;
+};
+
+/**
+ * @desc    获取所有档案分类（树形结构）
+ * @route   GET /api/archive-categories
+ * @access  Public/Protected（根据实际权限调整）
+ */
+exports.getArchiveCategories = async (req, res) => {
+    try {
+        // 查询所有分类，关联创建人信息，转为普通对象
+        const categories = await ArchiveCategory.find()
+            .populate('createdBy', 'name username')
+            .lean();
+
+        // 预处理：确保parentId不为undefined（与模型default: null保持一致）
+        const safeCategories = categories.map(cat => ({
+            ...cat,
+            parentId: cat.parentId ?? null
+        }));
+
+        // 构建树形结构
+        const tree = buildTree(safeCategories);
+
+        res.status(200).json({
+            success: true,
+            count: tree.length,
+            data: tree
+        });
+    } catch (error) {
+        console.error('获取档案分类失败：', error);
+        res.status(500).json({
+            success: false,
+            message: '服务器错误，无法获取档案分类',
+            error: process.env.NODE_ENV === 'development' ? error.message : undefined
+        });
+    }
+};
+
+/**
+ * @desc    获取单个档案分类
+ * @route   GET /api/archive-categories/:id
+ * @access  Public/Protected
+ */
+exports.getArchiveCategory = async (req, res) => {
+    try {
+        const category = await ArchiveCategory.findById(req.params.id)
+            .populate('createdBy', 'name username');
+
+        if (!category) {
+            return res.status(404).json({
+                success: false,
+                message: '未找到该档案分类'
+            });
+        }
+
+        res.status(200).json({
+            success: true,
+            data: category
+        });
+    } catch (error) {
+        console.error('获取单个分类失败：', error);
+        // 处理无效ID格式错误
+        if (error.kind === 'ObjectId') {
+            return res.status(404).json({
+                success: false,
+                message: '未找到该档案分类'
+            });
+        }
+        res.status(500).json({
+            success: false,
+            message: '服务器错误'
+        });
+    }
+};
+
+/**
+ * @desc    创建档案分类
+ * @route   POST /api/archive-categories
+ * @access  Protected（需权限控制）
+ */
+exports.createArchiveCategory = async (req, res) => {
+    try {
+        // 添加创建人信息（从登录用户获取，需中间件支持）
+        req.body.createdBy = req.user.id;
+
+        // 验证parentId是否存在（如果传入了parentId）
+        if (req.body.parentId) {
+            const parent = await ArchiveCategory.findById(req.body.parentId);
+            if (!parent) {
+                return res.status(400).json({
+                    success: false,
+                    message: '父分类不存在'
+                });
+            }
+        }
+
+        const category = await ArchiveCategory.create(req.body);
+
+        res.status(201).json({
+            success: true,
+            data: category
+        });
+    } catch (error) {
+        console.error('创建分类失败：', error);
+        // 处理重复名称错误（unique约束）
+        if (error.code === 11000) {
+            return res.status(400).json({
+                success: false,
+                message: '分类名称已存在'
+            });
+        }
+        // 处理字段验证错误
+        if (error.name === 'ValidationError') {
+            const messages = Object.values(error.errors).map(val => val.message);
+            return res.status(400).json({
+                success: false,
+                message: messages.join(', ')
+            });
+        }
+        res.status(500).json({
+            success: false,
+            message: '服务器错误，无法创建分类'
+        });
+    }
+};
+
+/**
+ * @desc    更新档案分类
+ * @route   PUT /api/archive-categories/:id
+ * @access  Protected
+ */
+exports.updateArchiveCategory = async (req, res) => {
+    try {
+        let category = await ArchiveCategory.findById(req.params.id);
+
+        if (!category) {
+            return res.status(404).json({
+                success: false,
+                message: '未找到该档案分类'
+            });
+        }
+
+        // 若更新parentId，需验证父分类存在
+        if (req.body.parentId) {
+            // 禁止将自身设为父分类
+            if (req.body.parentId.toString() === req.params.id) {
+                return res.status(400).json({
+                    success: false,
+                    message: '不能将自身设为父分类'
+                });
+            }
+            const parent = await ArchiveCategory.findById(req.body.parentId);
+            if (!parent) {
+                return res.status(400).json({
+                    success: false,
+                    message: '父分类不存在'
+                });
+            }
+        }
+
+        // 执行更新
+        category = await ArchiveCategory.findByIdAndUpdate(
+            req.params.id,
+            req.body,
+            { new: true, runValidators: true } // 返回更新后的数据，并触发验证
+        ).populate('createdBy', 'name username');
+
+        res.status(200).json({
+            success: true,
+            data: category
+        });
+    } catch (error) {
+        console.error('更新分类失败：', error);
+        if (error.code === 11000) {
+            return res.status(400).json({
+                success: false,
+                message: '分类名称已存在'
+            });
+        }
+        if (error.name === 'ValidationError') {
+            const messages = Object.values(error.errors).map(val => val.message);
+            return res.status(400).json({
+                success: false,
+                message: messages.join(', ')
+            });
+        }
+        if (error.kind === 'ObjectId') {
+            return res.status(404).json({
+                success: false,
+                message: '未找到该档案分类'
+            });
+        }
+        res.status(500).json({
+            success: false,
+            message: '服务器错误，无法更新分类'
+        });
+    }
+};
+
+/**
+ * @desc    删除档案分类
+ * @route   DELETE /api/archive-categories/:id
+ * @access  Protected
+ */
+exports.deleteArchiveCategory = async (req, res) => {
+    try {
+        const category = await ArchiveCategory.findById(req.params.id);
+
+        if (!category) {
+            return res.status(404).json({
+                success: false,
+                message: '未找到该档案分类'
+            });
+        }
+
+        // 检查是否有子分类（避免删除有子分类的父分类）
+        const children = await ArchiveCategory.find({ parentId: req.params.id });
+        if (children.length > 0) {
+            return res.status(400).json({
+                success: false,
+                message: '该分类下存在子分类，无法删除'
+            });
+        }
+
+        await category.deleteOne();
+
+        res.status(200).json({
+            success: true,
+            data: {}
+        });
+    } catch (error) {
+        console.error('删除分类失败：', error);
+        if (error.kind === 'ObjectId') {
+            return res.status(404).json({
+                success: false,
+                message: '未找到该档案分类'
+            });
+        }
+        res.status(500).json({
+            success: false,
+            message: '服务器错误，无法删除分类'
+        });
+    }
+};
